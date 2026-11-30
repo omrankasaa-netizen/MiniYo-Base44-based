@@ -218,7 +218,7 @@ export default function ProductPage() {
   const name = lang === 'ar' ? (product.name_ar || product.name) : product.name;
   const desc = lang === 'ar' ? (product.description_ar || product.description) : product.description;
   // Per-product size guide wins; fall back to the shared CMS default section.
-  const sizeGuideContent = product.size_guide || sizeGuideSection?.body || t('Size information will be provided soon.', 'سيتم توفير معلومات المقاسات قريباً.');
+  const sizeGuideContent = product.size_guide || sizeGuideSection?.body || '';
   const hasCompareDiscount = product.compare_at_price_usd > product.price_usd;
   const autoDiscount = getProductDiscount(product);
   const discountedPrice = autoDiscount ? getDiscountedPrice(product) : null;
@@ -242,12 +242,17 @@ export default function ProductPage() {
   const stringColors = product.colors ? product.colors.split('|').map((c) => c.trim()).filter(Boolean) : [];
   const sizes = variantSizes.length > 0 ? variantSizes : stringSizes;
   const colors = variantColors.length > 0 ? variantColors : stringColors;
+  // Only one colour (or one size)? Treat it as chosen so the shopper isn't
+  // stuck on "Select options" after picking a size.
+  const inStockColors = colors.filter((c) => variants.length === 0 || variants.some((v) => v.color === c && availableQty(v) > 0));
+  const effColor = selectedColor || (inStockColors.length === 1 ? inStockColors[0] : (colors.length === 1 ? colors[0] : ''));
+  const effSize = selectedSize || (sizes.length === 1 ? sizes[0] : '');
   // A color with an assigned variant photo becomes the first gallery slide.
   // Selecting a color resets imgIdx to 0 (including card deep links), so the
   // shopper immediately sees the exact color while remaining free to browse
   // the rest of the product gallery.
   const selectedColorImage = variants.find((v) =>
-    v.color === selectedColor && typeof v.image_url === 'string' && v.image_url.trim()
+    v.color === effColor && typeof v.image_url === 'string' && v.image_url.trim()
   )?.image_url?.trim() || null;
   const displayImages = selectedColorImage
     ? normalizeImages([selectedColorImage, ...catalogImages.filter((im) => im.url !== selectedColorImage)])
@@ -263,8 +268,8 @@ export default function ProductPage() {
       .reduce((s, v) => s + availableQty(v), 0);
   }
 
-  const selectedVariant = usesVariants && (!needsSize || selectedSize) && (!needsColor || selectedColor)
-    ? variants.find((v) => (!needsSize || v.size === selectedSize) && (!needsColor || v.color === selectedColor)) || null
+  const selectedVariant = usesVariants && (!needsSize || effSize) && (!needsColor || effColor)
+    ? variants.find((v) => (!needsSize || v.size === effSize) && (!needsColor || v.color === effColor)) || null
     : null;
 
   const stockQty = usesVariants
@@ -275,7 +280,7 @@ export default function ProductPage() {
   // CTA state: before the shopper finishes picking options the button should
   // invite selection ("Select options"), not cry "Out of Stock" — stockQty is
   // 0 whenever no variant is selected yet, which read as unavailable inventory.
-  const selectionComplete = !usesVariants || ((!needsSize || selectedSize) && (!needsColor || selectedColor));
+  const selectionComplete = !usesVariants || ((!needsSize || effSize) && (!needsColor || effColor));
   const totalVariantStock = usesVariants ? variants.reduce((s, v) => s + availableQty(v), 0) : stockQty;
   const allVariantsOos = usesVariants && variants.length > 0 && totalVariantStock <= 0;
   const ctaOutOfStock = usesVariants
@@ -286,7 +291,7 @@ export default function ProductPage() {
     : ctaOutOfStock
       ? t('Out of Stock', 'نفذ المخزون')
       : (usesVariants && !selectionComplete)
-        ? t('Select options', 'اختاري الخيارات')
+        ? (needsSize && !effSize ? t('Choose a size', 'اختاري المقاس') : t('Choose a colour', 'اختاري اللون'))
         : t('Add to Cart', 'أضف إلى السلة');
 
   const badgeCandidates = [];
@@ -301,14 +306,14 @@ export default function ProductPage() {
   }
 
   function ensureVariantSelection() {
-    if (needsSize && !selectedSize) {
+    if (needsSize && !effSize) {
       setSelectorError(t('Please choose a size', 'يرجى اختيار المقاس'));
       setShakeSelector(true);
       setTimeout(() => setShakeSelector(false), 300);
       return false;
     }
-    if (needsColor && !selectedColor) {
-      setSelectorError(t('Please choose a variant', 'يرجى اختيار اللون'));
+    if (needsColor && !effColor) {
+      setSelectorError(t('Please choose a colour', 'يرجى اختيار اللون'));
       setShakeSelector(true);
       setTimeout(() => setShakeSelector(false), 300);
       return false;
@@ -451,7 +456,7 @@ export default function ProductPage() {
                   <p className="text-sm font-medium text-foreground mb-2">{t('Color', 'اللون')}</p>
                   <div className="flex flex-wrap gap-2">
                     {colors.map((c) => {
-                      const outOfStock = usesVariants && variantStockFor({ color: c, size: needsSize && selectedSize ? selectedSize : undefined }) <= 0;
+                      const outOfStock = usesVariants && variantStockFor({ color: c, size: needsSize && effSize ? effSize : undefined }) <= 0;
                       return (
                         <button
                           key={c}
@@ -462,7 +467,7 @@ export default function ProductPage() {
                             setImgIdx(0);
                           }}
                           disabled={outOfStock}
-                          className={`min-h-[44px] px-4 rounded-full border text-sm ${outOfStock ? 'border-border text-muted-foreground/40 line-through' : selectedColor === c ? 'border-primary ring-2 ring-primary/35' : 'border-border text-foreground'}`}
+                          className={`min-h-[44px] px-4 rounded-full border text-sm ${outOfStock ? 'border-border text-muted-foreground/40 line-through' : effColor === c ? 'border-primary ring-2 ring-primary/35' : 'border-border text-foreground'}`}
                         >
                           {c}
                         </button>
@@ -477,14 +482,14 @@ export default function ProductPage() {
                   <p className="text-sm font-medium text-foreground mb-2">{t('Size', 'المقاس')}</p>
                   <div className="flex flex-wrap gap-2">
                     {sizes.map((s) => {
-                      const outOfStock = usesVariants && variantStockFor({ size: s, color: needsColor && selectedColor ? selectedColor : undefined }) <= 0;
+                      const outOfStock = usesVariants && variantStockFor({ size: s, color: needsColor && effColor ? effColor : undefined }) <= 0;
                       return (
                         <button
                           key={s}
                           type="button"
                           onClick={() => !outOfStock && setSelectedSize(s)}
                           disabled={outOfStock}
-                          className={`min-w-[48px] min-h-[48px] px-3 rounded-xl border text-sm font-semibold ${outOfStock ? 'border-border text-muted-foreground/40 line-through' : selectedSize === s ? 'border-primary bg-primary text-primary-foreground' : 'border-border text-foreground'}`}
+                          className={`min-w-[48px] min-h-[48px] px-3 rounded-xl border text-sm font-semibold ${outOfStock ? 'border-border text-muted-foreground/40 line-through' : effSize === s ? 'border-primary bg-primary text-primary-foreground' : 'border-border text-foreground'}`}
                         >
                           {s}
                         </button>
@@ -496,6 +501,7 @@ export default function ProductPage() {
               {/* Size guide — always open and pinned right under the size pills so
                   shoppers see it WHILE picking a size. Per-product guides differ
                   (product.size_guide wins), falling back to the CMS default. */}
+              {sizeGuideContent && (
               <div className="rounded-2xl border border-border bg-card overflow-hidden">
                 <div className="px-4 py-3 bg-muted/40 border-b border-border">
                   <span className="text-sm font-semibold text-foreground">{t('Size guide', 'دليل المقاسات')}</span>
@@ -504,6 +510,7 @@ export default function ProductPage() {
                   {sizeGuideContent}
                 </div>
               </div>
+              )}
               {selectorError && <p className="text-xs text-destructive mt-1">{selectorError}</p>}
             </div>
 

@@ -216,6 +216,12 @@ export default function ShopPage() {
   }, [variants]);
 
   const catMap = useMemo(() => Object.fromEntries(categories.map(c => [c.id, c])), [categories]);
+  // ?category= accepts a readable slug (/shop?category=rompers, used by the
+  // sitemap and homepage links) or a category id (older links).
+  const filterCategoryId = useMemo(
+    () => (filterCategory ? (categories.find(c => c.slug === filterCategory)?.id || filterCategory) : ''),
+    [filterCategory, categories],
+  );
   const collectionMap = useMemo(() => Object.fromEntries(collections.map(c => [c.id, c])), [collections]);
 
   // Category facet: flat list of categories that actually have products.
@@ -285,7 +291,7 @@ export default function ShopPage() {
         if (!p.name?.toLowerCase().includes(q) && !(p.name_ar || '').includes(q) && !(p.sku || '').toLowerCase().includes(q)) return false;
       }
       if (filterCategory) {
-        const isInCategory = p.category_id === filterCategory || p.subcategory_id === filterCategory;
+        const isInCategory = p.category_id === filterCategoryId || p.subcategory_id === filterCategoryId;
         if (!isInCategory) return false;
       }
       if (filterSubcategory && p.subcategory_id !== filterSubcategory) return false;
@@ -325,7 +331,7 @@ export default function ShopPage() {
       default: list = [...list].sort((a, b) => new Date(b.created_date) - new Date(a.created_date)); break;
     }
     return list;
-  }, [enriched, search, filterCategory, filterSubcategory, filterGender, filterAge, filterCollection, filterSizes, filterMaterials, filterTags, filterView, filterOnSale, filterInStock, filterPriceMin, filterPriceMax, filterSort, liveDiscounts, variantsByProduct]);
+  }, [enriched, search, filterCategory, filterCategoryId, filterSubcategory, filterGender, filterAge, filterCollection, filterSizes, filterMaterials, filterTags, filterView, filterOnSale, filterInStock, filterPriceMin, filterPriceMax, filterSort, liveDiscounts, variantsByProduct]);
 
   // Meta Pixel Search — fire when a search term settles (debounced so we don't
   // emit an event on every keystroke). Reports the matched result skus.
@@ -347,7 +353,7 @@ export default function ShopPage() {
     const chips = [];
     if (search) chips.push({ label: `"${search}"`, key: 'q' });
     if (filterCategory) {
-      const cat = catMap[filterCategory];
+      const cat = catMap[filterCategoryId];
       chips.push({ label: `Category: ${cat ? (lang === 'ar' ? (cat.name_ar || cat.name) : cat.name) : filterCategory}`, key: 'category' });
     }
     if (filterSubcategory) {

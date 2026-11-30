@@ -6,7 +6,8 @@ import { useSiteSettings } from '@/hooks/useSiteSettings';
 import { base44 } from '@/api/base44Client';
 import { useNavigate, Link } from 'react-router-dom';
 import { ShoppingBag, CheckCircle2, Tag, X, Loader2, Gift } from 'lucide-react';
-import { validatePromoCode, calcPromoDiscount } from '@/lib/discounts';
+import { validatePromoCode, calcPromoDiscount, hasSitewideDiscount } from '@/lib/discounts';
+import { useDiscounts } from '@/contexts/DiscountContext';
 import { reserveOrderStock, availableQty } from '@/lib/inventory';
 import { useQuery } from '@tanstack/react-query';
 import {
@@ -145,6 +146,10 @@ export default function CheckoutPage() {
   const [successInfo, setSuccessInfo] = useState(null);
   const [promoInput, setPromoInput] = useState('');
   const [promoCode, setPromoCode] = useState(null);
+  const { liveDiscounts = [] } = useDiscounts() || {};
+  // During a store-wide sale the discount is already in every price; codes don't stack.
+  const sitewideSale = hasSitewideDiscount(liveDiscounts);
+  useEffect(() => { if (sitewideSale) setPromoCode(null); }, [sitewideSale]);
   const [promoError, setPromoError] = useState('');
   const [promoLoading, setPromoLoading] = useState(false);
   const [phoneError, setPhoneError] = useState('');
@@ -241,7 +246,15 @@ export default function CheckoutPage() {
   const outsideFallback = Number.isFinite(Number(siteSettings.deliveryFeeOutside)) ? Number(siteSettings.deliveryFeeOutside) : 6;
   const isInsideCity = String(form.city || '').toLowerCase().includes('tripoli') || String(form.city || '').includes('طرابلس');
   const legacyFallbackFee = isInsideCity ? insideFallback : outsideFallback;
-  const zoneForFee = selectedZone || catchallZone || { fee_usd: legacyFallbackFee };
+  // Before an area is chosen, estimate with the most common zone fee (the
+  // catch-all zone's fee isn't what most customers pay).
+  const typicalZone = (() => {
+    const counts = {};
+    for (const z of shippingZones) if (!z.is_catchall && Number(z.fee_usd) > 0) counts[z.fee_usd] = (counts[z.fee_usd] || 0) + 1;
+    const fee = Object.entries(counts).sort((a, b) => b[1] - a[1])[0]?.[0];
+    return fee ? { fee_usd: Number(fee) } : null;
+  })();
+  const zoneForFee = selectedZone || typicalZone || catchallZone || { fee_usd: legacyFallbackFee };
   const deliveryFee = Number(zoneForFee?.fee_usd || legacyFallbackFee);
 
   // Apply member discount logic
@@ -312,6 +325,10 @@ export default function CheckoutPage() {
 
   async function handleApplyPromo() {
     setPromoError('');
+    if (sitewideSale) {
+      setPromoError(t('The sale discount is already applied to your order — codes can’t be combined with it.', 'خصم التخفيضات مطبّق تلقائياً على طلبك — لا يمكن دمجه مع رمز آخر.'));
+      return;
+    }
     setPromoLoading(true);
     const codes = await base44.entities.PromoCode.filter({ code: promoInput.toUpperCase().trim() }, 'code', 1);
     setPromoLoading(false);
@@ -899,9 +916,9 @@ export default function CheckoutPage() {
 
       <div className="max-w-3xl mx-auto px-4 py-8">
         <div className="flex items-center justify-between gap-3 mb-6">
-          <h1 className="text-2xl font-heading font-bold text-foreground">{t('Checkout', 'إتمام الطلب')}</h1>
+          <h1 className="text-2xl font-heading font-bold text-foreground shrink-0 whitespace-nowrap">{t('Checkout', 'إتمام الطلب')}</h1>
           <button onClick={() => navigate('/cart')}
-            className="text-sm font-medium text-primary hover:underline flex items-center gap-1">
+            className="text-xs sm:text-sm font-medium text-primary hover:underline flex items-center gap-1 text-end">
             {t('← Edit cart (your details are saved)', '← عدّل السلة (معلوماتك محفوظة)')}
           </button>
         </div>
@@ -1340,6 +1357,8 @@ export default function CheckoutPage() {
                       <span className="text-green-700 font-medium">
                         {isFreeShipping ? `${t('Free shipping', 'شحن مجاني')} (${t('promo', 'رمز')})` : `${t('Free', 'مجاني')} (${t('order over', 'طلب فوق')} $${freeShippingThreshold.toFixed(2)})`}
                       </span>
+                    ) : !form.shipping_zone_id && shippingZones.length > 0 ? (
+                      <span className="text-xs">{t('Choose your area', 'اختاري منطقتك')}</span>
                     ) : (
                       `$${effectiveDelivery.toFixed(2)}`
                     )}

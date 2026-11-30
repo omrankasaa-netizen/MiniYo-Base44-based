@@ -14,6 +14,7 @@
 import { queryRecords } from './db.js';
 import { decorateBundle } from './bundles.js';
 import { normalizeSku } from './metaFeed.js';
+import { breadcrumbLd, setSplashH1 } from './pageMeta.js';
 
 const SITE_BASE = process.env.MINIYO_SITE_BASE || 'https://miniyokids.com';
 const DEFAULT_SHARE_IMAGE = `${SITE_BASE}/miniyo-share.jpg`;
@@ -202,6 +203,9 @@ export function buildProductMetaBlock(product, preloadedProduct = null) {
   const image = rawImage
     ? (/^https?:\/\//i.test(rawImage) ? rawImage : `${SITE_BASE}${rawImage.startsWith('/') ? '' : '/'}${rawImage}`)
     : DEFAULT_SHARE_IMAGE;
+  // Sharing/search previews look much sharper with the 1600px derivative than
+  // the 600px grid card the product record stores.
+  const shareImage = image.replace(/\/card\.webp(\?.*)?$/, '/large.webp$1');
   // Availability from the stock fields (mirrors metaFeed.js mapAvailability,
   // with one legacy tolerance: an Active product whose stock_quantity was never
   // set at all is treated as available — only an explicit 0 marks it out).
@@ -221,6 +225,8 @@ export function buildProductMetaBlock(product, preloadedProduct = null) {
   if (socialDesc) lines.push(`<meta name="description" content="${escapeAttr(socialDesc)}" />`);
   lines.push('<meta name="author" content="MiniYo" />');
   lines.push(`<link rel="canonical" href="${escapeAttr(url)}" />`);
+  lines.push(`<link rel="alternate" hreflang="x-default" href="${escapeAttr(url)}" />`);
+  lines.push(`<link rel="alternate" hreflang="en" href="${escapeAttr(url)}" />`);
 
   // Open Graph product tags — Meta's preferred catalog microdata source.
   lines.push('<meta property="og:type" content="product" />');
@@ -228,7 +234,7 @@ export function buildProductMetaBlock(product, preloadedProduct = null) {
   lines.push(`<meta property="og:url" content="${escapeAttr(url)}" />`);
   lines.push(`<meta property="og:title" content="${escapeAttr(name)}" />`);
   if (socialDesc) lines.push(`<meta property="og:description" content="${escapeAttr(socialDesc)}" />`);
-  lines.push(`<meta property="og:image" content="${escapeAttr(image)}" />`);
+  lines.push(`<meta property="og:image" content="${escapeAttr(shareImage)}" />`);
   lines.push('<meta property="og:locale" content="en_US" />');
   lines.push('<meta property="og:locale:alternate" content="ar_AR" />');
   if (sku) lines.push(`<meta property="product:retailer_item_id" content="${escapeAttr(sku)}" />`);
@@ -244,7 +250,7 @@ export function buildProductMetaBlock(product, preloadedProduct = null) {
   lines.push('<meta name="twitter:card" content="summary_large_image" />');
   lines.push(`<meta name="twitter:title" content="${escapeAttr(name)}" />`);
   if (socialDesc) lines.push(`<meta name="twitter:description" content="${escapeAttr(socialDesc)}" />`);
-  lines.push(`<meta name="twitter:image" content="${escapeAttr(image)}" />`);
+  lines.push(`<meta name="twitter:image" content="${escapeAttr(shareImage)}" />`);
 
   // Inline product payload for instant SPA first render on /product/:slug.
   // Keep this strictly public: only fields already shown on storefront UI.
@@ -260,7 +266,7 @@ export function buildProductMetaBlock(product, preloadedProduct = null) {
     ...(sku ? { productID: sku, sku } : {}),
     name,
     ...(jsonLdDesc ? { description: jsonLdDesc } : {}),
-    ...(product.image_url ? { image } : {}),
+    ...(product.image_url ? { image: shareImage } : {}),
     brand: { '@type': 'Brand', name: 'MiniYo' },
     ...(aggregateRating
       ? {
@@ -283,6 +289,12 @@ export function buildProductMetaBlock(product, preloadedProduct = null) {
   // Escape `<` so a value can never break out of the <script> element.
   const jsonLdStr = JSON.stringify(jsonLd).replace(/</g, '\\u003c');
   lines.push(`<script type="application/ld+json">${jsonLdStr}</script>`);
+  const crumbs = breadcrumbLd([
+    { name: 'Home', url: `${SITE_BASE}/` },
+    { name: 'Shop', url: `${SITE_BASE}/shop` },
+    { name, url },
+  ]);
+  lines.push(`<script type="application/ld+json">${JSON.stringify(crumbs).replace(/</g, '\\u003c')}</script>`);
 
   return lines.map((l) => `    ${l}`).join('\n');
 }
@@ -296,5 +308,5 @@ export function injectProductMeta(template, product, preloadedProduct = null) {
   if (start === -1 || endMarker === -1) return template;
   const end = endMarker + SOCIAL_END.length;
   const block = buildProductMetaBlock(product, preloadedProduct);
-  return template.slice(0, start) + block + template.slice(end);
+  return setSplashH1(template.slice(0, start) + block + template.slice(end), (product.name || 'MiniYo').trim());
 }
