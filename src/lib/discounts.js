@@ -149,3 +149,10 @@ export function calcManualOrderTotals({ items = [], deliveryFee = 0, discountTyp
   const grandTotal = round2(Math.max(0, subtotal - discount + delivery));
   return { subtotal, discount, delivery, grandTotal };
 }
+/**
+ * True while an automatic discount covers the whole store (e.g. a flash sale).
+ * Promo codes are blocked then, so a code can't be stacked on the sale price.
+ */
+export function hasSitewideDiscount(liveDiscounts = []) {
+  return (liveDiscounts || []).some((d) => d && d.applies_to === 'all_products' && Number(d.value) > 0);
+}

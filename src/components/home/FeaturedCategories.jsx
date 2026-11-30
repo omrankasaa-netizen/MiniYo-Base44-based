@@ -81,7 +81,7 @@ export default function FeaturedCategories() {
                 className="snap-start shrink-0"
               >
                 <Link
-                  to={`/shop?category=${cat.id}`}
+                  to={`/shop?category=${cat.slug || cat.id}`}
                   className="group flex flex-col items-center gap-3 w-36 sm:w-44"
                 >
                   <div className="w-36 h-36 sm:w-44 sm:h-44 rounded-3xl overflow-hidden bg-accent/20 border border-border/60 shadow-sm group-hover:shadow-md group-hover:-translate-y-1 transition-all duration-300">

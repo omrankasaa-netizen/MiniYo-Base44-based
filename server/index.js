@@ -23,6 +23,7 @@ import { runR2HostMigration } from './r2HostMigration.js';
 import { getStorage } from './storage.js';
 import { optimizeAndStore, bufferFromBase64 } from './imageOptimize.js';
 import { getProductPagePayloadBySlug, injectProductMeta } from './productMeta.js';
+import { resolvePageMeta, injectPageMeta } from './pageMeta.js';
 import { buildFeedCsv } from './metaFeed.js';
 import { buildTiktokFeedCsv } from './tiktokFeed.js';
 import { aiProductDraft } from './aiDraft.js';
@@ -859,13 +860,11 @@ function xmlEscape(v) {
 // checkout, account, admin, and auth-utility pages (register/reset-password).
 const SITEMAP_STATIC_PAGES = [
   { loc: '/', priority: '1.0' },
-  { loc: '/shop', priority: '0.5' },
-  { loc: '/gifts', priority: '0.5' },
+  { loc: '/shop', priority: '0.9' },
+  { loc: '/gifts', priority: '0.8' },
   { loc: '/faq', priority: '0.5' },
   { loc: '/about', priority: '0.5' },
   { loc: '/track', priority: '0.5' },
-  { loc: '/wishlist', priority: '0.5' },
-  { loc: '/login', priority: '0.5' },
   { loc: '/legal/contact', priority: '0.5' },
   { loc: '/legal/shipping', priority: '0.5' },
   { loc: '/legal/returns', priority: '0.5' },
@@ -887,6 +886,16 @@ app.get('/sitemap.xml', (req, res) => {
       urls.push(
         `  <url><loc>${xmlEscape(SITE_BASE + page.loc)}</loc>`
         + `<changefreq>weekly</changefreq><priority>${page.priority}</priority></url>`,
+      );
+    }
+    // Category listing pages that actually contain active products.
+    const usedCats = new Set(products.flatMap((p) => [p.category_id, p.subcategory_id]).filter(Boolean));
+    for (const c of queryRecords('Category', { limit: 1000 })) {
+      if (!c || !usedCats.has(c.id)) continue;
+      const key = c.slug || c.id;
+      urls.push(
+        `  <url><loc>${xmlEscape(`${SITE_BASE}/shop?category=${encodeURIComponent(key)}`)}</loc>`
+        + '<changefreq>weekly</changefreq><priority>0.7</priority></url>',
       );
     }
     for (const p of products) {
@@ -1229,7 +1238,8 @@ if (fs.existsSync(DIST)) {
     res.sendFile(path.join(DIST, 'llms.txt'));
   });
 
-  app.use(express.static(DIST, { setHeaders: setStaticCacheHeaders }));
+  // index:false so "/" reaches the per-page SEO handler below instead of the raw shell.
+  app.use(express.static(DIST, { setHeaders: setStaticCacheHeaders, index: false }));
 
   // Server-inject per-product structured data for product detail pages so
   // Meta's non-JS crawler / Pixel catalog scanner sees per-product OG product
@@ -1253,9 +1263,35 @@ if (fs.existsSync(DIST)) {
     }
   });
 
+  // Every other storefront page: per-page title/description/canonical (and
+  // noindex for cart/checkout/account) so they stop presenting as the homepage.
+  function readSeoSettings() {
+    const out = {};
+    for (const r of queryRecords('SiteSetting', { limit: 500 })) {
+      if (['whatsapp_number', 'instagram_url', 'facebook_url', 'tiktok_url'].includes(r?.setting_key)) {
+        out[r.setting_key] = r.setting_value;
+      }
+    }
+    return out;
+  }
   app.get(/^(?!\/api\/).*/, (req, res) => {
     res.set('Cache-Control', 'no-cache');
-    res.sendFile(INDEX_HTML);
+    try {
+      let category = null;
+      const catParam = typeof req.query.category === 'string' ? req.query.category : '';
+      if (req.path === '/shop' && catParam) {
+        category = queryRecords('Category', { query: { slug: catParam }, limit: 1 })[0]
+          || queryRecords('Category', { query: { id: catParam }, limit: 1 })[0]
+          || null;
+      }
+      const meta = resolvePageMeta(req.path, { category });
+      if (!meta) return res.sendFile(INDEX_HTML);
+      const template = fs.readFileSync(INDEX_HTML, 'utf8');
+      return res.type('html').send(injectPageMeta(template, meta, meta.isHome ? readSeoSettings() : {}));
+    } catch (e) {
+      console.error('[pageMeta] inject failed:', e?.message);
+      return res.sendFile(INDEX_HTML);
+    }
   });
 } else {
   app.get('/', (req, res) => {
