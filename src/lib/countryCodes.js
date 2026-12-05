@@ -244,6 +244,21 @@ export function stripTrunkZero(national) {
   return String(national || '').replace(/\D/g, '').replace(/^0+/, '');
 }
 
+// Clean what the customer typed, pasted or autofilled into the national-number
+// box: keep digits, drop a leading 00 / +<dial code> (e.g. '+961 70 123 456'
+// pasted from WhatsApp, or an iOS autofill of the full international number),
+// then cap the length. The dial code is only stripped when the digits are too
+// long to be a national number, so a number that merely starts with the same
+// digits is never cut.
+export function cleanPhoneInput(value, country) {
+  let d = String(value || '').replace(/\D/g, '');
+  const max = country?.iso === 'LB' ? 9 : (country?.len?.[1] || 15);
+  const dial = String(country?.dial || '');
+  if (d.startsWith('00') && d.length > max) d = d.slice(2);
+  if (dial && d.startsWith(dial) && d.length > max) d = d.slice(dial.length);
+  return d.slice(0, max);
+}
+
 // Lebanese mobile rules (national significant number, trunk 0 removed):
 //   03 (Touch)            → NSN '3XXXXXX'  = 7 digits
 //   70/71/76/78/79 (Alfa) → NSN '7XXXXXXX' = 8 digits

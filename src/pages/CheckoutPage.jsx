@@ -17,7 +17,7 @@ import { updateAdvancedMatching } from '@/lib/pixel';
 import { ttInitiateCheckout, ttCompletePayment, ttNotifyPurchase } from '@/lib/tiktokPixel';
 import { ga4TrackBeginCheckout, ga4TrackPurchase } from '@/lib/ga4';
 import { readStoredUtmAttribution } from '@/lib/utmAttribution';
-import { DEFAULT_COUNTRY, findCountry, validateNationalNumber, validateLebaneseMobile, toE164, stripTrunkZero } from '@/lib/countryCodes';
+import { DEFAULT_COUNTRY, findCountry, validateNationalNumber, validateLebaneseMobile, toE164, stripTrunkZero, cleanPhoneInput } from '@/lib/countryCodes';
 import CountryCodeSelect from '@/components/checkout/CountryCodeSelect';
 import { giftBoxFee as calcGiftBoxFee, whishWhatsappText, cardLinkWhatsappText, waLink, CARD_LINK_METHOD } from '@/lib/giftOptions';
 
@@ -171,6 +171,7 @@ export default function CheckoutPage() {
   }, [form, gift, phoneCountry, phoneHasWhatsApp, altLebanesePhone, createAccount]);
 
   const [addressError, setAddressError] = useState('');
+  const [addressErrorField, setAddressErrorField] = useState(''); // 'city' | 'street'
   const [stockError, setStockError] = useState('');
 
   // Auto-fill address from customer's first saved address (if exists and logged in)
@@ -352,6 +353,18 @@ export default function CheckoutPage() {
     return regex.test(email);
   }
 
+  // Bring a validation error into view next to its field. On mobile the
+  // customer taps "Place order" at the bottom of a long form; an error printed
+  // above the fold looked like the button did nothing.
+  function revealError(fieldId) {
+    requestAnimationFrame(() => {
+      const el = document.getElementById(fieldId);
+      if (!el) return;
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      try { el.focus({ preventScroll: true }); } catch { /* non-focusable */ }
+    });
+  }
+
   // Per-country phone validation. form.customer_phone holds only the national
   // digits (dial code lives in phoneCountry); validation uses the country's
   // NSN length range from countryCodes.js.
@@ -429,6 +442,7 @@ export default function CheckoutPage() {
     if (form.customer_email && form.customer_email.trim() && !validateEmail(form.customer_email)) {
       setEmailError(t('Please enter a valid email address', 'يرجى إدخال عنوان بريد إلكتروني صحيح'));
       setSubmitting(false);
+      revealError('checkout-customer_email');
       return;
     }
 
@@ -442,6 +456,7 @@ export default function CheckoutPage() {
     if (!form.customer_phone || !form.customer_phone.trim()) {
       setPhoneError(t('Phone is required for COD delivery', 'الهاتف مطلوب للتوصيل عند الاستلام'));
       setSubmitting(false);
+      revealError('checkout-phone');
       return;
     }
 
@@ -460,6 +475,7 @@ export default function CheckoutPage() {
         ));
       }
       setSubmitting(false);
+      revealError('checkout-phone');
       return;
     }
     const isLebanese = activeCountry.iso === 'LB';
@@ -472,6 +488,7 @@ export default function CheckoutPage() {
         'يرجى تأكيد أن هذا الرقم يتوفر على واتساب، أو إضافة رقم لبناني ليتمكن موظف التوصيل من التواصل معك.'
       ));
       setSubmitting(false);
+      revealError('checkout-phone');
       return;
     }
     if (altLebanesePhone.trim() && !validateAltLebanese(altLebanesePhone)) {
@@ -480,6 +497,7 @@ export default function CheckoutPage() {
         'رقم التوصيل اللبناني يجب أن يكون رقم خليوي صحيح (03 أو 70 أو 71 أو 76 أو 78 أو 79 أو 81).'
       ));
       setSubmitting(false);
+      revealError('checkout-phone');
       return;
     }
     const normalizedPhone = normalizePhone();
@@ -491,26 +509,30 @@ export default function CheckoutPage() {
       if (!form.customer_email || !form.customer_email.trim()) {
         setEmailError(t('An email address is required to create your account', 'البريد الإلكتروني مطلوب لإنشاء حسابك'));
         setSubmitting(false);
+        revealError('checkout-customer_email');
         return;
       }
       if (!accountPassword || accountPassword.length < 8) {
         setAccountPasswordError(t('Password must be at least 8 characters', 'كلمة المرور يجب أن تكون 8 أحرف على الأقل'));
         setSubmitting(false);
+        revealError('checkout-account-password');
         return;
       }
     }
 
     // Require city and street to prevent obviously fake/incomplete addresses.
     if (!form.city || form.city.trim().length < 2) {
-      setAddressError(t('Please enter your city.', 'يرجى إدخال المدينة.'));
+      setAddressError(t('Please choose your city.', 'يرجى اختيار المدينة.'));
+      setAddressErrorField('city');
       setSubmitting(false);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      revealError('checkout-city');
       return;
     }
     if (!form.street || form.street.trim().length < 3) {
-      setAddressError(t('Please enter your street / area (min 3 characters).', 'يرجى إدخال الشارع أو المنطقة (د حروف على الأقل).'));
+      setAddressError(t('Please enter your street / area (min 3 characters).', 'يرجى إدخال الشارع أو المنطقة (٣ أحرف على الأقل).'));
+      setAddressErrorField('street');
       setSubmitting(false);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      revealError('checkout-street');
       return;
     }
 
@@ -803,7 +825,15 @@ export default function CheckoutPage() {
       setSuccessInfo({ payment_method: form.payment_method, total: grandTotal });
       setSuccess(order.order_number);
     } catch (err) {
-      alert(err.message);
+      // Show a human message (the raw server text meant nothing to customers)
+      // with a way out, and keep the technical reason in the console.
+      console.error('Order submission failed:', err);
+      const wa = siteSettings.whatsappNumber ? ` (WhatsApp ${siteSettings.whatsappNumber})` : '';
+      setStockError(t(
+        `We couldn't place your order just now. Please try again — your cart is saved. If it keeps happening, message us on WhatsApp${wa} and we'll take your order there.`,
+        `ما قدرنا نسجّل طلبك هلّق. جرّبي مرة تانية — السلة محفوظة. إذا تكررت المشكلة، راسلينا على واتساب${wa} ومنسجّل الطلب هونيك.`
+      ));
+      window.scrollTo({ top: 0, behavior: 'smooth' });
     } finally {
       setSubmitting(false);
     }
@@ -943,6 +973,7 @@ export default function CheckoutPage() {
                     <div className="flex items-center rounded-xl border border-input bg-background min-h-[44px]">
                       <CountryCodeSelect value={phoneCountry} onChange={(iso) => { setPhoneCountry(iso); setPhoneError(''); }} />
                       <input
+                        id="checkout-phone"
                         required={required}
                         type="tel"
                         inputMode="tel"
@@ -953,8 +984,9 @@ export default function CheckoutPage() {
                         onChange={e => {
                           // Keep digits only — but NOT the trunk-zero strip, so a
                           // Lebanese customer typing 03... sees their leading 0.
-                          // Validation/normalization strip it where appropriate.
-                          const raw = e.target.value.replace(/\D/g, '').slice(0, activeCountry.iso === 'LB' ? 9 : activeCountry.len[1]);
+                          // A pasted/autofilled +961… is reduced to the national
+                          // number (it used to be cut to 9 digits and rejected).
+                          const raw = cleanPhoneInput(e.target.value, activeCountry);
                           setF(k, raw);
                           setPhoneError('');
                         }}
@@ -963,6 +995,7 @@ export default function CheckoutPage() {
                     </div>
                   ) : (
                     <input 
+                      id={`checkout-${k}`}
                       required={required}
                       type={type || 'text'}
                       inputMode={inputMode}
@@ -1008,7 +1041,7 @@ export default function CheckoutPage() {
                         inputMode="tel"
                         dir="ltr"
                         value={altLebanesePhone}
-                        onChange={(e) => { setAltLebanesePhone(e.target.value.replace(/\D/g, '').slice(0, 9)); setPhoneError(''); }}
+                        onChange={(e) => { setAltLebanesePhone(cleanPhoneInput(e.target.value, { iso: 'LB', dial: '961' })); setPhoneError(''); }}
                         onFocus={focusFieldIntoView}
                         placeholder="7x xxx xxx"
                         className="w-full px-3 py-2.5 bg-transparent text-sm min-h-[44px]"
@@ -1045,6 +1078,7 @@ export default function CheckoutPage() {
                       <div>
                         <label className="text-xs text-muted-foreground block mb-1">{t('Choose a password *', 'اختاري كلمة مرور *')}</label>
                         <input
+                          id="checkout-account-password"
                           type="password"
                           autoComplete="new-password"
                           value={accountPassword}
@@ -1080,12 +1114,15 @@ export default function CheckoutPage() {
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="text-xs text-muted-foreground block mb-1">{t('City', 'المدينة')}</label>
-                  <select value={form.city} onFocus={focusFieldIntoView} onChange={e => setF('city', e.target.value)}
+                  <label className="text-xs text-muted-foreground block mb-1">{t('City *', 'المدينة *')}</label>
+                  <select id="checkout-city" value={form.city} onFocus={focusFieldIntoView} onChange={e => { setF('city', e.target.value); if (addressErrorField === 'city') setAddressError(''); }}
                     className="w-full px-3 py-2 rounded-xl border border-input bg-background text-sm">
                     <option value="">--</option>
                     {CITIES.map(c => <option key={c}>{c}</option>)}
                   </select>
+                  {addressErrorField === 'city' && addressError && (
+                    <p className="text-xs text-destructive mt-1">{addressError}</p>
+                  )}
                 </div>
                 <div>
                   <label className="text-xs text-muted-foreground block mb-1">{t('District', 'المنطقة')}</label>
@@ -1094,16 +1131,16 @@ export default function CheckoutPage() {
                 </div>
               </div>
               {[
-                { k: 'street', label: t('Street', 'الشارع'), autoComplete: 'street-address' },
+                { k: 'street', label: t('Street / area *', 'الشارع / المنطقة *'), autoComplete: 'street-address' },
                 { k: 'building', label: t('Building', 'البناية'), autoComplete: 'address-level2' },
                 { k: 'floor', label: t('Floor (optional)', 'الطابق (اختياري)') },
                 { k: 'landmark', label: t('Landmark (optional)', 'علامة مميزة (اختياري)') },
               ].map(({ k, label, autoComplete }) => (
                 <div key={k}>
                   <label className="text-xs text-muted-foreground block mb-1">{label}</label>
-                  <input value={form[k]} onFocus={focusFieldIntoView} onChange={e => setF(k, e.target.value)} autoComplete={autoComplete}
+                  <input id={`checkout-${k}`} value={form[k]} onFocus={focusFieldIntoView} onChange={e => { setF(k, e.target.value); if (k === 'street' && addressErrorField === 'street') setAddressError(''); }} autoComplete={autoComplete}
                     className="w-full px-3 py-2.5 rounded-xl border border-input bg-background text-sm min-h-[44px]" />
-                  {k === 'street' && addressError && (
+                  {k === 'street' && addressErrorField === 'street' && addressError && (
                     <p className="text-xs text-destructive mt-1">{addressError}</p>
                   )}
                 </div>
