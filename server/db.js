@@ -23,24 +23,34 @@ const journalMode = process.env.MINIYO_JOURNAL_MODE || (onMountedVolume ? 'DELET
 // app can boot and re-seed instead of crash-looping into a 502.
 function openDatabase() {
   const candidate = new Database(DB_PATH);
-  candidate.pragma('foreign_keys = ON');
   try {
-    candidate.pragma(`journal_mode = ${journalMode}`);
-  } catch {
-    candidate.pragma('journal_mode = DELETE');
+    candidate.pragma('foreign_keys = ON');
+    try {
+      candidate.pragma(`journal_mode = ${journalMode}`);
+    } catch {
+      candidate.pragma('journal_mode = DELETE');
+    }
+    // Read the schema to surface corruption early.
+    candidate.prepare('SELECT count(*) FROM sqlite_master').get();
+    return candidate;
+  } catch (e) {
+    candidate.close();
+    throw e;
   }
-  // Touch the file with a trivial query to surface corruption early.
-  candidate.prepare('SELECT 1').get();
-  return candidate;
 }
 
 let _db;
 try {
   _db = openDatabase();
 } catch (e) {
-  console.error(`[db] failed to open ${DB_PATH}: ${e?.message}. Recreating fresh.`);
+  // Only a damaged file is replaced. Anything else (locked file, full disk,
+  // volume not mounted yet) must stop the boot so the platform retries it.
+  if (!['SQLITE_CORRUPT', 'SQLITE_NOTADB'].includes(e?.code)) throw e;
+  // Never delete it: those are the shop's orders and customers.
+  const aside = `.corrupt-${Date.now()}`;
+  console.error(`[db] ${DB_PATH} is damaged (${e.message}). Kept as ${DB_PATH}${aside}; starting a new database.`);
   for (const suffix of ['', '-wal', '-shm', '-journal']) {
-    try { fs.rmSync(DB_PATH + suffix, { force: true }); } catch { /* ignore */ }
+    if (fs.existsSync(DB_PATH + suffix)) fs.renameSync(DB_PATH + suffix, DB_PATH + aside + suffix);
   }
   _db = openDatabase();
 }

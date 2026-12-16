@@ -1,6 +1,8 @@
 import { db, createRecord, getRecord, updateRecord, deleteRecord, queryRecords, bulkCreate, nowIso, kvGet, kvSet } from './db.js';
 import { sendEmail } from './email.js';
 import { expandBundleLines } from './bundles.js';
+import { findPriceProblems } from './orderChecks.js';
+import { returnOrder } from './orderReturns.js';
 import { bulkImportProducts as runBulkImport, cleanupSeedProducts as runSeedCleanup } from './bulkImport.js';
 import { getDashboardMetrics as computeDashboardMetrics, buildOrdersCsv, invalidateDashboardCache } from './dashboard.js';
 import {
@@ -229,6 +231,7 @@ function reserveStock({ order_id }, user) {
 
   try {
     const created = runReservation();
+    if (o.loyalty_pending && !isAdmin(user)) afterShopperPlacement(o);
     return { ok: true, movements_created: created };
   } catch (e) {
     if (e && e._shortages) {
@@ -237,6 +240,20 @@ function reserveStock({ order_id }, user) {
       return { _status: 409, ok: false, shortages: e._shortages };
     }
     throw e;
+  }
+}
+
+// Runs once per website order, right after its stock is held (stock_reserved
+// stops a second run). Never fails the order: the customer has already placed it.
+function afterShopperPlacement(order) {
+  try {
+    const promo = order.promo_code
+      ? queryRecords('PromoCode', { query: { code: order.promo_code }, limit: 1 })[0] : null;
+    const problems = findPriceProblems(order, queryRecords('OrderItem', { query: { order_id: order.id } }));
+    if (promo) updateRecord('PromoCode', promo.id, { times_used: (Number(promo.times_used) || 0) + 1 });
+    updateRecord('Order', order.id, { price_alert: problems.join(' · ') });
+  } catch (e) {
+    console.error('[orders] placement checks failed:', e?.message);
   }
 }
 
@@ -693,12 +710,19 @@ function membershipEngine(body) {
   }
 
   if (action === 'consume_credit') {
+    // Public, so it is tied to a real order: one credit per placed order, taken
+    // from the customer who placed it.
+    const order = body.order_id ? getRecord('Order', body.order_id) : null;
+    if (!order || !order.stock_reserved || order.credit_consumed || loyaltyCustomerFor(order)?.id !== customer_id) {
+      return { consumed: false, reason: 'No matching order' };
+    }
     const credits = queryRecords('FreeDeliveryCredit', {
       query: { customer_id, status: 'available' }, sort: 'granted_at', limit: 1,
     });
     if (credits.length === 0) return { consumed: false, reason: 'No available credits' };
     const credit = credits[0];
-    updateRecord('FreeDeliveryCredit', credit.id, { status: 'used', used_at: nowIso(), used_on_order: '' });
+    updateRecord('FreeDeliveryCredit', credit.id, { status: 'used', used_at: nowIso(), used_on_order: order.id });
+    updateRecord('Order', order.id, { credit_consumed: true });
     const customer = getRecord('Customer', customer_id);
     const remaining = Math.max(0, (customer?.free_delivery_credits_remaining || 1) - 1);
     if (customer) updateRecord('Customer', customer_id, { free_delivery_credits_remaining: remaining });
@@ -816,7 +840,7 @@ async function sendOrderNotification(body) {
 
   const items = queryRecords('OrderItem', { query: { order_id } });
   const itemsHtml = items.map((it) =>
-    `<tr><td>${it.product_name} ${[it.size, it.color].filter(Boolean).join(' / ')}</td><td>×${it.quantity}</td><td>$${Number(it.line_total_usd || 0).toFixed(2)}</td></tr>`
+    `<tr><td>${escapeHtml(it.product_name)} ${escapeHtml([it.size, it.color].filter(Boolean).join(' / '))}</td><td>×${Number(it.quantity) || 0}</td><td>$${Number(it.line_total_usd || 0).toFixed(2)}</td></tr>`
   ).join('');
   const giftHtml = order.is_gift
     ? `<p><strong>🎁 GIFT ORDER</strong>${order.gift_box ? ' · PREMIUM GIFT BOX' : order.gift_wrapping ? ' · wrapping requested' : ''}${order.hide_invoice_price ? ' · hide prices on slip' : ''}</p>
@@ -828,7 +852,10 @@ async function sendOrderNotification(body) {
     : String(order.payment_method || '').toLowerCase() === 'whish'
     ? `<p><strong>💳 WHISH</strong> — wait for $${Number(order.grand_total_usd || 0).toFixed(2)} (payment proof on WhatsApp, order ${order.order_number}) before dispatching, then mark it paid in the order.</p>`
     : '';
-  const html = `<!DOCTYPE html><html><body><h2>New Order: ${order.order_number}</h2>
+  const alertHtml = order.price_alert
+    ? `<p><strong>⚠ CHECK THE PRICE before confirming</strong>: ${escapeHtml(order.price_alert)}</p>` : '';
+  const html = `<!DOCTYPE html><html><body><h2>New Order: ${escapeHtml(order.order_number)}</h2>
+    ${alertHtml}
     ${whishHtml}
     ${giftHtml}
     <p>Customer: ${escapeHtml(order.customer_name || '')} · ${escapeHtml(order.customer_phone || '')}<br/>
@@ -837,7 +864,7 @@ async function sendOrderNotification(body) {
     <table border="1" cellpadding="6"><tbody>${itemsHtml}</tbody></table>
     <p>Delivery: $${Number(order.delivery_fee_usd || 0).toFixed(2)}<br/>
     <strong>Total: $${Number(order.grand_total_usd || 0).toFixed(2)}</strong><br/>
-    Payment: ${order.payment_method}</p></body></html>`;
+    Payment: ${escapeHtml(order.payment_method)}</p></body></html>`;
 
   const result = await sendEmail({
     to: adminEmail, subject: `New Order ${order.order_number}`, html,
@@ -915,8 +942,12 @@ async function sendOrderStatusUpdate(body) {
 // Automation event (events-only) instead of a direct customer email. The OTP
 // verification email sent at /api/auth/register is separate and untouched.
 async function sendWelcomeEmailNew(body) {
-  const { customer_id, email, name, full_name } = body;
-  if (!customer_id || !email) return { _status: 400, error: 'customer_id and email required' };
+  // Public, so the address comes from the customer record: the request must not
+  // be able to send MiniYo email to whoever it likes.
+  const { customer_id } = body;
+  const customer = typeof customer_id === 'string' ? getRecord('Customer', customer_id) : null;
+  if (!customer?.email) return { _status: 404, error: 'Customer not found' };
+  const { email, name, full_name } = customer;
   const already = queryRecords('EmailLog', {
     query: { email_type: 'welcome', customer_id, status: 'sent' }, sort: 'sent_at', limit: 1,
   });
@@ -1723,6 +1754,7 @@ const REGISTRY = {
   sendOrderStatusUpdate,
   sendWelcomeEmailNew,
   onOrderDelivered,
+  returnOrder,
   bulkImportProducts,
   cleanupSeedProducts,
   listUsers,
@@ -1757,9 +1789,10 @@ const GUARDS = {
   membershipEngine: 'public',
   sendOrderConfirmation: 'public',
   sendOrderNotification: 'public',
-  sendOrderStatusUpdate: 'public',
+  sendOrderStatusUpdate: 'staff',
   sendWelcomeEmailNew: 'public',
   onOrderDelivered: 'staff',
+  returnOrder: 'staff',
   seedShippingZones: 'admin',
   cleanupOrphanVariants: 'admin',
   cleanupCategories: 'admin',

@@ -202,7 +202,7 @@ export default function OrdersPage() {
             <ul className="max-h-40 overflow-y-auto space-y-1">
               {(importResult.results || []).map((r, i) => (
                 <li key={i} className={!r.ok ? 'text-destructive' : r.warnings?.length ? 'text-amber-700' : 'text-green-700'}>
-                  r.ok ? `✓ ${r.customer} → ${r.order_number} ($${Number(r.grand_total_usd || 0).toFixed(2)})${r.warnings?.length ? ` — ⚠ ${r.warnings.join('; ')}` : ''}` : `✗ ${r.customer}: ${r.error}`}
+                  {r.ok ? `✓ ${r.customer} → ${r.order_number} ($${Number(r.grand_total_usd || 0).toFixed(2)})${r.warnings?.length ? ` — ⚠ ${r.warnings.join('; ')}` : ''}` : `✗ ${r.customer}: ${r.error}`}
                 </li>
               ))}
             </ul>
@@ -270,6 +270,11 @@ export default function OrdersPage() {
                       {o.needs_review && (
                         <span className="ml-2 px-1.5 py-0.5 rounded-full bg-destructive/10 text-destructive text-[10px] font-sans font-semibold" title={o.import_errors || 'Needs review'}>
                           ⚠ review
+                        </span>
+                      )}
+                      {o.price_alert && o.order_status === 'New' && (
+                        <span className="ml-2 px-1.5 py-0.5 rounded-full bg-destructive/10 text-destructive text-[10px] font-sans font-semibold" title={o.price_alert}>
+                          ⚠ check price
                         </span>
                       )}
                     </td>

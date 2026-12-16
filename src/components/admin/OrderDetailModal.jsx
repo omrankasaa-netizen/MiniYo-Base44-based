@@ -413,6 +413,14 @@ export default function OrderDetailModal({ order, onClose, onUpdated, currentUse
         </div>
 
         <div className="flex-1 overflow-y-auto p-6 space-y-5">
+          {/* Website order whose prices do not match the shop (server/orderChecks.js) */}
+          {order.price_alert && order.order_status === 'New' && (
+            <div className="bg-destructive/5 border border-destructive/25 rounded-xl px-4 py-3 space-y-1">
+              <p className="text-sm font-semibold text-destructive">⚠ Check the price before confirming</p>
+              <p className="text-xs text-destructive/90">{order.price_alert}</p>
+              <p className="text-xs text-muted-foreground">A price or sale may have changed while the customer was checking out.</p>
+            </div>
+          )}
           {/* Needs-review import banner */}
           {(order.needs_review || reserveErr) && (
             <div className="bg-destructive/5 border border-destructive/25 rounded-xl px-4 py-3 space-y-1">

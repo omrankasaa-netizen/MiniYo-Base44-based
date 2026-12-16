@@ -1,7 +1,5 @@
 // Return flow for COD orders that come back from the customer/courier.
-// Registered as a dedicated admin route in server/index.js
-// (POST /api/functions/returnOrder) — same surgical-route pattern as
-// aiProductDraft, because functions.js exceeds the text-push limit.
+// Registered in server/functions.js (staff and above).
 //
 // What it does, atomically (one db.transaction):
 //   • Committed orders (Confirmed → Out for Delivery / Delivered): every line
@@ -20,6 +18,7 @@
 // Idempotent: a second call on an already-returned order is a no-op.
 
 import { db, queryRecords, getRecord, updateRecord, bulkCreate, nowIso } from './db.js';
+import { expandBundleLines } from './bundles.js';
 
 // Goods come back only once they're physically out the door.
 const RETURNABLE_STATUSES = ['Out for Delivery', 'Delivered'];
@@ -46,7 +45,8 @@ export function returnOrder({ order_id } = {}, user) {
     return { _status: 409, error: `Only Out for Delivery or Delivered orders can be marked returned (this order is ${o.order_status})` };
   }
 
-  const items = queryRecords('OrderItem', { query: { order_id } });
+  // Gift bundles hold no stock of their own: restock the items inside them.
+  const items = expandBundleLines(queryRecords('OrderItem', { query: { order_id } }), (id) => getRecord('Product', id));
   const reason = `Order ${o.order_number || order_id} returned`;
   const by = user?.email || 'system';
   const committed = !!o.stock_committed;

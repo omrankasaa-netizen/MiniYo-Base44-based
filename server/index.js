@@ -29,6 +29,9 @@ import { buildFeedCsv } from './metaFeed.js';
 import { buildTiktokFeedCsv } from './tiktokFeed.js';
 import { aiProductDraft } from './aiDraft.js';
 import { decorateBundle } from './bundles.js';
+import {
+  cleanShopperOrder, cleanShopperOrderItem, cleanShopperReview, cleanShopperCustomer,
+} from './orderChecks.js';
 import { stripAdminOnlyFields, usesAdminOnlyField } from './privateFields.js';
 import { sendCapiEvent, buildUserData, mergeClientHashedUserData, firstValidMetaFbc } from './metaCapiClient.js';
 import {
@@ -173,11 +176,20 @@ app.use((req, res, next) => {
   res.set('Content-Security-Policy-Report-Only', CSP_REPORT_ONLY);
   next();
 });
-// Limit is generous so the bulk-import endpoint can accept a base64 spreadsheet
-// plus a base64 images zip in a single JSON body.
-app.use(express.json({ limit: '150mb' }));
-app.use(express.urlencoded({ extended: true, limit: '150mb' }));
 app.use(cookieParser());
+// Only signed-in staff send large bodies (image uploads, and bulk import with a
+// base64 spreadsheet plus an images zip). Everyone else gets a small limit, so
+// a stranger cannot fill the server's memory.
+const LARGE_BODY_PATHS = new Set([
+  '/api/upload', '/api/functions/bulkImportProducts', '/api/functions/aiProductDraft',
+  '/api/functions/bulkCreateOrders',
+]);
+const largeJson = express.json({ limit: '150mb' });
+const smallJson = express.json({ limit: '1mb' });
+app.use((req, res, next) => {
+  const large = LARGE_BODY_PATHS.has(req.path) && isAdmin(getUserFromRequest(req));
+  return (large ? largeJson : smallJson)(req, res, next);
+});
 
 // CSP violation reports (report-only policy above). Browsers POST these as
 // application/csp-report which the global JSON parser ignores, so parse the
@@ -215,7 +227,12 @@ function parseListParams(req) {
 
 function handleError(res, e) {
   const status = e?.status || 500;
-  res.status(status).json({ error: e?.message || 'Internal error' });
+  if (status >= 500) {
+    // Internal details belong in the log, not in the visitor's browser.
+    console.error('[server] request failed:', e?.stack || e);
+    return res.status(status).json({ error: 'Something went wrong. Please try again.' });
+  }
+  return res.status(status).json({ error: e?.message || 'Request failed' });
 }
 
 // Trivial health probe for uptime/synthetic monitors.
@@ -428,7 +445,7 @@ app.post('/api/functions/aiProductDraft', async (req, res) => {
   } catch (e) { handleError(res, e); }
 });
 
-app.post('/api/functions/:name', async (req, res) => {
+app.post('/api/functions/:name', writeRateLimit, async (req, res) => {
   try {
     const user = getUserFromRequest(req);
     const result = await invokeFunction(req.params.name, req.body || {}, user);
@@ -450,6 +467,7 @@ app.post('/api/upload', async (req, res) => {
   try {
     const user = getUserFromRequest(req);
     if (!user) return res.status(401).json({ error: 'Not authenticated' });
+    if (!isAdmin(user)) return res.status(403).json({ error: 'Forbidden' });
     const { filename, content_base64 } = req.body || {};
     if (!content_base64) return res.status(400).json({ error: 'content_base64 required' });
     const buffer = bufferFromBase64(content_base64);
@@ -496,10 +514,9 @@ const isAdmin = (user) => !!user && ['super_admin', 'admin', 'staff'].includes(u
 const PUBLIC_WRITES = {
   Order: ['create'],
   OrderItem: ['create'],
-  OrderStatusHistory: ['create'],
   Customer: ['create'],
   Review: ['create'],
-  PromoCode: ['update'], // guests may ONLY increment times_used by 1 (see below)
+  PromoCode: ['update'], // accepted but ignored, see the PUT route
 };
 
 // Fields a non-admin may never write on a Customer record (CRM/loyalty state).
@@ -567,18 +584,6 @@ function authorizeWrite(op) {
     }
 
     if (PUBLIC_WRITES[entity]?.includes(op)) {
-      // Non-admin PromoCode update: allow ONLY a times_used increment of exactly 1
-      // (checkout's promo redemption counter). Previously a guest could rewrite
-      // ANY promo field — e.g. set a 100% discount or activate dead codes.
-      if (entity === 'PromoCode' && op === 'update') {
-        const rec = getRecord('PromoCode', req.params.id);
-        const keys = Object.keys(req.body || {});
-        const nextVal = Number(req.body?.times_used);
-        if (!rec || keys.length !== 1 || keys[0] !== 'times_used'
-            || nextVal !== (Number(rec.times_used) || 0) + 1) {
-          return res.status(403).json({ error: 'Forbidden' });
-        }
-      }
       return next();
     }
     return forbid();
@@ -605,6 +610,9 @@ function bundleFindVariant(productId, size, color) {
 function withBundleStock(product) {
   return decorateBundle(product, (id) => getRecord('Product', id), bundleFindVariant);
 }
+
+// Hidden products are unreleased or withdrawn: admin roles only.
+const isOnSale = (product) => !product.status || product.status === 'Active';
 
 function sanitize(entity, record, user) {
   if (entity === 'Product' && record) {
@@ -755,7 +763,13 @@ app.get('/api/entities/:entity', ensureEntity, authorizeRead, (req, res) => {
     // Shoppers only ever see reviews an admin has published.
     const scoped = req.params.entity === 'Review' && !isAdmin(user)
       ? { ...query, is_published: true } : query;
-    let records = queryRecords(req.params.entity, { query: scoped, sort, limit })
+    const hideInactive = req.params.entity === 'Product' && !isAdmin(user);
+    let found = queryRecords(req.params.entity, { query: scoped, sort, limit: hideInactive ? null : limit });
+    if (hideInactive) {
+      found = found.filter(isOnSale);
+      if (limit != null) found = found.slice(0, limit);
+    }
+    let records = found
       .map((r) => sanitize(req.params.entity, r, user));
     if (req.redactCustomer) records = records.map(redactCustomer);
     // Admin reads must never be edge-cached; otherwise recently-saved settings
@@ -774,7 +788,8 @@ app.get('/api/entities/:entity/:id', ensureEntity, authorizeRead, (req, res) => 
     const record = getRecord(req.params.entity, req.params.id);
     if (!record) return res.status(404).json({ error: 'Not found' });
     const user = getUserFromRequest(req);
-    if (req.params.entity === 'Review' && !record.is_published && !isAdmin(user)) {
+    if (!isAdmin(user) && ((req.params.entity === 'Review' && !record.is_published)
+      || (req.params.entity === 'Product' && !isOnSale(record)))) {
       return res.status(404).json({ error: 'Not found' });
     }
     if (CACHEABLE_CONTENT_ENTITIES.has(req.params.entity) && !isAdmin(user)) {
@@ -808,24 +823,18 @@ app.post('/api/entities/:entity', ensureEntity, writeRateLimit, authorizeWrite('
     if (req.params.entity === 'Order' && blockedCustomerFor(req.body || {})) {
       return res.status(403).json({ error: 'This account is blocked from placing orders. Please contact support.' });
     }
-    const body = { ...(req.body || {}) };
-    if (req.params.entity === 'Order' && !isAdmin(getUserFromRequest(req))) {
-      // Only staff can confirm a prepaid (Whish) payment: a shopper must never
-      // be able to create an order already marked paid ("collect $0").
-      const prepaid = ['whish', 'card payment link'].includes(String(body.payment_method || '').toLowerCase());
-      body.payment_status = prepaid ? 'pending' : '';
-      delete body.payment_confirmed_at;
-      // Loyalty spend is counted by the server once staff mark it Delivered.
-      body.loyalty_pending = true;
-      delete body.loyalty_spend_usd;
-      delete body.delivered_processed;
-    }
-    if (req.params.entity === 'Customer' && !isAdmin(getUserFromRequest(req))) {
-      // Sign-up always starts from zero, whatever the browser sends.
-      for (const k of CUSTOMER_WRITE_BLOCKLIST) delete body[k];
-      Object.assign(body, {
-        current_tier: 'Bronze', lifetime_spend_usd: 0, free_delivery_credits_remaining: 0,
-      });
+    const shopper = !isAdmin(getUserFromRequest(req));
+    let body = { ...(req.body || {}) };
+    if (shopper) {
+      // The server, not the browser, sets ids and dates.
+      for (const k of ['id', '_id', 'created_date', 'updated_date']) delete body[k];
+      const clean = {
+        Order: cleanShopperOrder,
+        OrderItem: cleanShopperOrderItem,
+        Review: cleanShopperReview,
+        Customer: cleanShopperCustomer,
+      }[req.params.entity];
+      if (clean) body = clean(body);
     }
     const record = createRecord(req.params.entity, body);
     maybeInvalidateDashboard(req.params.entity);
@@ -835,6 +844,12 @@ app.post('/api/entities/:entity', ensureEntity, writeRateLimit, authorizeWrite('
 
 app.put('/api/entities/:entity/:id', ensureEntity, writeRateLimit, authorizeWrite('update'), (req, res) => {
   try {
+    if (req.params.entity === 'PromoCode' && !isAdmin(getUserFromRequest(req))) {
+      // Uses are counted when the order reserves its stock. Checkout tabs opened
+      // before that change still send this, so answer without changing anything.
+      return getRecord('PromoCode', req.params.id)
+        ? res.json({ id: req.params.id }) : res.status(404).json({ error: 'Not found' });
+    }
     const record = updateRecord(req.params.entity, req.params.id, req.body || {});
     maybeInvalidateDashboard(req.params.entity);
     res.json(sanitize(req.params.entity, record, getUserFromRequest(req)));
@@ -1312,7 +1327,8 @@ if (fs.existsSync(DIST)) {
   const INDEX_HTML = path.join(DIST, 'index.html');
   app.get('/product/:slug', async (req, res, next) => {
     try {
-      const payload = await getProductPagePayloadBySlug(req.params.slug);
+      const found = await getProductPagePayloadBySlug(req.params.slug);
+      const payload = found && isOnSale(found.product) ? found : null;
       const template = fs.readFileSync(INDEX_HTML, 'utf8');
       res.set('Cache-Control', 'no-cache');
       // Unknown slug: serve the SPA shell (the client renders its own NotFound
@@ -1360,6 +1376,10 @@ if (fs.existsSync(DIST)) {
     res.status(200).send('Backend running. Build the frontend with `npm run build` to serve the SPA.');
   });
 }
+
+// Errors raised before a route runs (malformed or oversized bodies).
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => handleError(res, err));
 
 // Bind to 0.0.0.0 so the platform router (Railway/Render/etc.) can reach the app.
 // Binding to the default (localhost) causes the proxy to 502 even though the

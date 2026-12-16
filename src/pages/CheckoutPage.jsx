@@ -733,7 +733,8 @@ export default function CheckoutPage() {
         try {
           await base44.functions.invoke('membershipEngine', {
             action: 'consume_credit',
-            customer_id: customer.id
+            customer_id: customer.id,
+            order_id: order.id
           });
         } catch (e) {
           console.error('Credit consumption failed:', e);
@@ -741,12 +742,8 @@ export default function CheckoutPage() {
       }
 
       // Loyalty spend and tier upgrades are handled by the server once the order
-      // is marked Delivered (onOrderDelivered), never reported from here.
-
-      // Increment promo code usage
-      if (promoCode) {
-        await base44.entities.PromoCode.update(promoCode.id, { times_used: (promoCode.times_used || 0) + 1 });
-      }
+      // is marked Delivered (onOrderDelivered), never reported from here. Promo
+      // code uses are counted by the server when the stock is reserved.
 
       // Save preferred payment method for logged-in customers
       if (currentUser?.id) {
