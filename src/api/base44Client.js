@@ -23,7 +23,7 @@ async function request(method, url, body) {
     headers: {},
   };
   const sentinel = getSentinel();
-  if (sentinel) opts.cache = 'no-store';
+  if (needsFreshRead()) opts.cache = 'no-store';
   if (sentinel) opts.headers.Authorization = `Bearer ${sentinel}`;
   if (body !== undefined) {
     opts.headers['Content-Type'] = 'application/json';
@@ -64,8 +64,15 @@ function normalizeListArgs(a, b) {
   return { sort, limit };
 }
 
+// The session cookie can outlive the localStorage sentinel, so admin screens
+// always skip shared caches: a cached guest copy has no cost fields.
+function needsFreshRead() {
+  return !!getSentinel()
+    || (typeof window !== 'undefined' && window.location.pathname.startsWith('/admin'));
+}
+
 function authBypassKey() {
-  return getSentinel() ? Date.now().toString(36) : null;
+  return needsFreshRead() ? Date.now().toString(36) : null;
 }
 
 function normalizeFilterQuery(input) {

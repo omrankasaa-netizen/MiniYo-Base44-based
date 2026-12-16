@@ -28,6 +28,7 @@ import { buildFeedCsv } from './metaFeed.js';
 import { buildTiktokFeedCsv } from './tiktokFeed.js';
 import { aiProductDraft } from './aiDraft.js';
 import { decorateBundle } from './bundles.js';
+import { stripAdminOnlyFields, usesAdminOnlyField } from './privateFields.js';
 import { sendCapiEvent, buildUserData, mergeClientHashedUserData, firstValidMetaFbc } from './metaCapiClient.js';
 import {
   derivePurchaseEventId, buildPurchaseCustomData, buildPurchaseUserData,
@@ -585,8 +586,11 @@ function withBundleStock(product) {
   return decorateBundle(product, (id) => getRecord('Product', id), bundleFindVariant);
 }
 
-function sanitize(entity, record) {
-  if (entity === 'Product' && record) return withBundleStock(record);
+function sanitize(entity, record, user) {
+  if (entity === 'Product' && record) {
+    const product = withBundleStock(record);
+    return isAdmin(user) ? product : stripAdminOnlyFields(entity, product);
+  }
   if (entity === 'User' && record) {
     const { password_hash, otp_hash, otp_expires_at, otp_attempts, ...rest } = record;
     return rest;
@@ -618,7 +622,19 @@ const CACHEABLE_CONTENT_ENTITIES = new Set([
 const SENSITIVE_READ_ENTITIES = new Set([
   'Order', 'OrderItem', 'OrderStatusHistory', 'Customer', 'CustomerAddress',
   'User', 'EmailLog', 'AuditLog', 'WishlistItem',
+  // Back-office and loyalty records. Only PromoCode (exact code lookup at
+  // checkout) and MembershipHistory (own account page) have a shopper read.
+  'Purchase', 'Overhead', 'InventoryMovement', 'FreeDeliveryCredit',
+  'MembershipHistory', 'PromoCode',
 ]);
+
+// Checkout validates a typed promo code by looking up that exact code. Anything
+// broader (no filter, other fields, a list of codes) would enumerate them all.
+function isPromoCodeLookup(req) {
+  if (req.params.id) return false;
+  const q = parseListParams(req).query || {};
+  return Object.keys(q).length === 1 && typeof q.code === 'string' && q.code !== '';
+}
 
 // Fields a GUEST may see when probing a Customer by exact email (checkout
 // prefill / tier display). Phone, notes, tags and CRM internals stay hidden.
@@ -639,6 +655,7 @@ function authorizeRead(req, res, next) {
   const user = getUserFromRequest(req);
   if (isAdmin(user)) return next();
   const isList = !req.params.id;
+  if (entity === 'PromoCode' && isPromoCodeLookup(req)) return next();
 
   if (!user) {
     // Guests get exactly one read: a REDACTED customer-by-email probe used by
@@ -691,13 +708,18 @@ function authorizeRead(req, res, next) {
     case 'OrderStatusHistory':
       ok = isList && !!q.order_id && ownsOrder(q.order_id);
       break;
+    case 'MembershipHistory':
+      ok = isList
+        ? typeof q.customer_id === 'string' && ownCustomers.has(q.customer_id)
+        : ownCustomers.has(getRecord('MembershipHistory', req.params.id)?.customer_id);
+      break;
     case 'WishlistItem':
       ok = isList
         ? q.user_id === user.id
         : getRecord('WishlistItem', req.params.id)?.user_id === user.id;
       break;
     default:
-      ok = false; // EmailLog / AuditLog are admin-only
+      ok = false; // EmailLog, AuditLog, Purchase, Overhead, … are admin-only
   }
   if (!ok) return res.status(403).json({ error: 'Forbidden' });
   next();
@@ -706,10 +728,16 @@ function authorizeRead(req, res, next) {
 app.get('/api/entities/:entity', ensureEntity, authorizeRead, (req, res) => {
   try {
     const { query, sort, limit } = parseListParams(req);
-    let records = queryRecords(req.params.entity, { query, sort, limit })
-      .map((r) => sanitize(req.params.entity, r));
-    if (req.redactCustomer) records = records.map(redactCustomer);
     const user = getUserFromRequest(req);
+    if (!isAdmin(user) && usesAdminOnlyField(req.params.entity, { query, sort })) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+    // Shoppers only ever see reviews an admin has published.
+    const scoped = req.params.entity === 'Review' && !isAdmin(user)
+      ? { ...query, is_published: true } : query;
+    let records = queryRecords(req.params.entity, { query: scoped, sort, limit })
+      .map((r) => sanitize(req.params.entity, r, user));
+    if (req.redactCustomer) records = records.map(redactCustomer);
     // Admin reads must never be edge-cached; otherwise recently-saved settings
     // (e.g. ShippingZone/SiteSetting) can appear "not persisted" for minutes.
     if (CACHEABLE_CONTENT_ENTITIES.has(req.params.entity) && !isAdmin(user)) {
@@ -726,12 +754,15 @@ app.get('/api/entities/:entity/:id', ensureEntity, authorizeRead, (req, res) => 
     const record = getRecord(req.params.entity, req.params.id);
     if (!record) return res.status(404).json({ error: 'Not found' });
     const user = getUserFromRequest(req);
+    if (req.params.entity === 'Review' && !record.is_published && !isAdmin(user)) {
+      return res.status(404).json({ error: 'Not found' });
+    }
     if (CACHEABLE_CONTENT_ENTITIES.has(req.params.entity) && !isAdmin(user)) {
       res.set('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
     } else if (isAdmin(user)) {
       res.set('Cache-Control', 'no-store');
     }
-    res.json(sanitize(req.params.entity, record));
+    res.json(sanitize(req.params.entity, record, user));
   } catch (e) { handleError(res, e); }
 });
 
@@ -767,7 +798,7 @@ app.post('/api/entities/:entity', ensureEntity, writeRateLimit, authorizeWrite('
     }
     const record = createRecord(req.params.entity, body);
     maybeInvalidateDashboard(req.params.entity);
-    res.json(sanitize(req.params.entity, record));
+    res.json(sanitize(req.params.entity, record, getUserFromRequest(req)));
   } catch (e) { handleError(res, e); }
 });
 
@@ -775,7 +806,7 @@ app.put('/api/entities/:entity/:id', ensureEntity, writeRateLimit, authorizeWrit
   try {
     const record = updateRecord(req.params.entity, req.params.id, req.body || {});
     maybeInvalidateDashboard(req.params.entity);
-    res.json(sanitize(req.params.entity, record));
+    res.json(sanitize(req.params.entity, record, getUserFromRequest(req)));
   } catch (e) { handleError(res, e); }
 });
 
