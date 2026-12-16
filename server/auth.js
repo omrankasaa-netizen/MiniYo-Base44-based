@@ -52,6 +52,9 @@ export function verifyResetToken(token) {
   try {
     const payload = jwt.verify(String(token || ''), JWT_SECRET);
     if (payload?.purpose !== 'password_reset' || !payload?.sub) return null;
+    // Works once: setting a password invalidates every earlier link.
+    const changedAt = getRecord('User', payload.sub)?.password_changed_at;
+    if (changedAt && payload.iat <= changedAt) return null;
     return payload;
   } catch {
     return null;
@@ -80,6 +83,16 @@ export function clearSessionCookie(res) {
   res.clearCookie(COOKIE_NAME, { path: '/' });
 }
 
+// Signed up but never entered the emailed code. Accounts that predate the code
+// (and staff created by invite) have no otp_hash and are not affected.
+export function needsEmailVerification(user) {
+  return !!user && !user.email_verified && !!user.otp_hash;
+}
+
+function issuedBeforePasswordChange(payload, user) {
+  return !!user.password_changed_at && payload.iat < user.password_changed_at;
+}
+
 // Resolve the current user from cookie OR Authorization: Bearer <token>.
 export function getUserFromRequest(req) {
   let token = req.cookies?.[COOKIE_NAME];
@@ -89,9 +102,15 @@ export function getUserFromRequest(req) {
   }
   if (!token) return null;
   const payload = verifyToken(token);
-  if (!payload?.sub) return null;
+  // A password-reset token is signed with the same key but is not a session.
+  if (!payload?.sub || payload.purpose) return null;
   const user = getRecord('User', payload.sub);
-  if (!user) return null;
+  if (!user || needsEmailVerification(user)) return null;
+  if (issuedBeforePasswordChange(payload, user)) return null;
+  // Ownership checks trust user.email, so it must still be the address the
+  // account logs in with (it could once be edited freely through update-me).
+  const cred = getCredentialByUserId(user.id);
+  if (cred && cred.email !== String(user.email || '').toLowerCase()) return null;
   delete user.password_hash;
   delete user.otp_hash;
   return user;
@@ -100,7 +119,7 @@ export function getUserFromRequest(req) {
 // Public-facing user shape (never leak credentials).
 export function publicUser(user) {
   if (!user) return null;
-  const { password_hash, otp_hash, ...rest } = user;
+  const { password_hash, otp_hash, otp_expires_at, otp_attempts, ...rest } = user;
   return rest;
 }
 
@@ -138,8 +157,18 @@ export function authenticate(email, password) {
   return user;
 }
 
-export function setPassword(userId, newPassword) {
+// Signs out every existing session (see issuedBeforePasswordChange).
+function storePassword(userId, newPassword) {
   updateCredentialPassword(userId, hashPassword(newPassword));
+  updateRecord('User', userId, { password_changed_at: Math.floor(Date.now() / 1000) });
+}
+
+// Used by the emailed reset link, which also proves the address is theirs.
+export function setPassword(userId, newPassword) {
+  storePassword(userId, newPassword);
+  updateRecord('User', userId, {
+    email_verified: true, otp_hash: '', otp_expires_at: 0, otp_attempts: 0,
+  });
 }
 
 // Securely change a logged-in user's password.
@@ -167,7 +196,7 @@ export function changePassword(userId, currentPassword, newPassword) {
     err.status = 400;
     throw err;
   }
-  updateCredentialPassword(userId, hashPassword(newPassword));
+  storePassword(userId, newPassword);
   return true;
 }
 
@@ -188,7 +217,10 @@ export function issueOtp(userId) {
 export function verifyOtp(userId, code) {
   const user = getRecord('User', userId);
   if (!user) return { ok: false, error: 'Account not found', status: 404 };
-  if (user.email_verified) return { ok: true }; // already verified — idempotent
+  // Never treat "already verified" as success: the caller issues a session.
+  if (user.email_verified) {
+    return { ok: false, error: 'This email is already verified. Please log in.', status: 400 };
+  }
   if (!user.otp_hash || !user.otp_expires_at) {
     return { ok: false, error: 'No verification code pending. Please request a new one.', status: 400 };
   }
@@ -213,10 +245,15 @@ export function verifyOtp(userId, code) {
   return { ok: true };
 }
 
+// The only fields an account may change about itself. The email decides which
+// orders and addresses the account can read, so it must never be editable here.
+const SELF_EDITABLE_FIELDS = ['full_name', 'phone', 'preferred_payment'];
+
 export function updateUser(userId, patch) {
-  const clean = { ...patch };
-  delete clean.password_hash;
-  delete clean.role; // role changes go through the dedicated admin endpoint
+  const clean = {};
+  for (const k of SELF_EDITABLE_FIELDS) {
+    if (patch?.[k] !== undefined) clean[k] = String(patch[k] ?? '').slice(0, 200);
+  }
   return updateRecord('User', userId, clean);
 }
 

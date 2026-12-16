@@ -11,6 +11,7 @@ import {
   queryRecords, ENTITIES, nowIso,
 } from './db.js';
 import {
+  needsEmailVerification,
   registerUser, authenticate, signToken, setSessionCookie, clearSessionCookie,
   getUserFromRequest, publicUser, findUserByEmail, setPassword, changePassword, updateUser,
   issueOtp, verifyOtp as verifyOtpCode, signResetToken, verifyResetToken,
@@ -232,10 +233,29 @@ app.get('/api/auth/me', (req, res) => {
   res.json(publicUser(user));
 });
 
+function sendVerificationCode(user, trigger) {
+  const code = issueOtp(user.id);
+  if (process.env.MINIYO_OTP_DEBUG === '1') console.log(`[otp:${trigger}] ${user.email} -> ${code}`);
+  sendEmail({
+    to: user.email,
+    subject: 'Your MiniYo verification code',
+    html: otpEmailHtml(code),
+    email_type: 'otp_verification',
+    customer_id: user.id,
+    trigger_event: trigger,
+  }).catch(() => {});
+}
+
 app.post('/api/auth/login', authRateLimit, (req, res) => {
   try {
     const { email, password } = req.body || {};
     const user = authenticate(email, password);
+    if (needsEmailVerification(user)) {
+      // Right password, but the address was never proven to be theirs. Without
+      // this, signing up with someone else's email opened that person's orders.
+      sendVerificationCode(user, 'login');
+      return res.status(403).json({ error: 'Please verify your email to log in', requires_otp: true });
+    }
     const token = signToken(user.id);
     setSessionCookie(res, token);
     res.json({ access_token: token, user: publicUser(user) });
@@ -246,19 +266,16 @@ app.post('/api/auth/register', authRateLimit, (req, res) => {
   try {
     const { email, password, full_name, phone } = req.body || {};
     if (!email || !password) return res.status(400).json({ error: 'email and password required' });
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email))) {
+      return res.status(400).json({ error: 'Please enter a valid email address' });
+    }
+    if (String(password).length < 8) {
+      return res.status(400).json({ error: 'Password must be at least 8 characters' });
+    }
     const user = registerUser({ email, password, full_name, phone, role: 'customer' });
     // Issue a real verification code and email it. Email send is best-effort
     // (never blocks signup), but the code is required to obtain a session.
-    const code = issueOtp(user.id);
-    if (process.env.MINIYO_OTP_DEBUG === '1') console.log(`[otp:register] ${user.email} -> ${code}`);
-    sendEmail({
-      to: user.email,
-      subject: 'Your MiniYo verification code',
-      html: otpEmailHtml(code),
-      email_type: 'otp_verification',
-      customer_id: user.id,
-      trigger_event: 'register',
-    }).catch(() => {});
+    sendVerificationCode(user, 'register');
     res.json({ ok: true, email: user.email, requires_otp: true });
   } catch (e) { handleError(res, e); }
 });
@@ -284,18 +301,7 @@ app.post('/api/auth/resend-otp', authRateLimit, (req, res) => {
     const { email } = req.body || {};
     const user = findUserByEmail(email);
     // Do not reveal whether the account exists.
-    if (user && !user.email_verified) {
-      const code = issueOtp(user.id);
-      if (process.env.MINIYO_OTP_DEBUG === '1') console.log(`[otp:resend] ${user.email} -> ${code}`);
-      sendEmail({
-        to: user.email,
-        subject: 'Your MiniYo verification code',
-        html: otpEmailHtml(code),
-        email_type: 'otp_verification',
-        customer_id: user.id,
-        trigger_event: 'resend_otp',
-      }).catch(() => {});
-    }
+    if (user && !user.email_verified) sendVerificationCode(user, 'resend_otp');
     res.json({ ok: true });
   } catch (e) { handleError(res, e); }
 });
@@ -314,7 +320,7 @@ app.post('/api/auth/update-me', (req, res) => {
   } catch (e) { handleError(res, e); }
 });
 
-app.post('/api/auth/change-password', (req, res) => {
+app.post('/api/auth/change-password', authRateLimit, (req, res) => {
   try {
     const user = getUserFromRequest(req);
     if (!user) return res.status(401).json({ error: 'Not authenticated' });
@@ -323,7 +329,10 @@ app.post('/api/auth/change-password', (req, res) => {
       return res.status(400).json({ error: 'currentPassword and newPassword are required' });
     }
     changePassword(user.id, currentPassword, newPassword);
-    res.json({ ok: true });
+    // Every older session just ended; keep this one signed in.
+    const token = signToken(user.id);
+    setSessionCookie(res, token);
+    res.json({ ok: true, access_token: token });
   } catch (e) { handleError(res, e); }
 });
 
@@ -375,6 +384,9 @@ app.post('/api/users/invite', (req, res) => {
     }
     const { email, role = 'staff' } = req.body || {};
     if (!email) return res.status(400).json({ error: 'email required' });
+    if (!['staff', 'admin', 'super_admin'].includes(role)) {
+      return res.status(400).json({ error: 'Invalid role' });
+    }
     // Only a super admin may grant elevated (admin/super_admin) roles; a regular
     // admin can invite staff only. Prevents privilege escalation via invite.
     if (['admin', 'super_admin'].includes(role) && actor.role !== 'super_admin') {
@@ -384,6 +396,9 @@ app.post('/api/users/invite', (req, res) => {
     if (!user) {
       const tempPassword = crypto.randomUUID();
       user = registerUser({ email, password: tempPassword, role });
+    } else if (user.role === 'super_admin' || (user.role === 'admin' && actor.role !== 'super_admin')) {
+      // Inviting an existing owner or admin must not demote them.
+      return res.status(403).json({ error: 'This person already has admin access. Change roles on the Team page.' });
     } else {
       user = updateRecord('User', user.id, { role });
     }
@@ -509,6 +524,12 @@ function customerIdsForUser(user) {
 function authorizeWrite(op) {
   return (req, res, next) => {
     const user = getUserFromRequest(req);
+    // Accounts and roles change only through the auth, invite and setUserRole
+    // endpoints; here any staff member could make themselves super admin. The
+    // audit log is append-only.
+    if (req.params.entity === 'User' || (req.params.entity === 'AuditLog' && op !== 'create')) {
+      return res.status(user ? 403 : 401).json({ error: user ? 'Forbidden' : 'Authentication required' });
+    }
     if (isAdmin(user)) return next();
     const entity = req.params.entity;
     const forbid = () => res.status(user ? 403 : 401).json({
@@ -543,7 +564,6 @@ function authorizeWrite(op) {
         }
         return res.status(403).json({ error: 'Forbidden' });
       }
-      if (entity === 'AuditLog' && op === 'create') return next();
     }
 
     if (PUBLIC_WRITES[entity]?.includes(op)) {

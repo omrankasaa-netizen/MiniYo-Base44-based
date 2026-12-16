@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useLocation } from "react-router-dom";
 import { base44 } from "@/api/base44Client";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -12,12 +12,14 @@ import { trackCompleteRegistration } from "@/lib/metaPixel";
 import { ttCompleteRegistration } from "@/lib/tiktokPixel";
 
 export default function Register() {
-  const [email, setEmail] = useState("");
+  // Login sends accounts that never entered their code here to finish.
+  const verifyEmail = useLocation().state?.verifyEmail || "";
+  const [email, setEmail] = useState(verifyEmail);
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
-  const [showOtp, setShowOtp] = useState(false);
+  const [showOtp, setShowOtp] = useState(!!verifyEmail);
   const [otpCode, setOtpCode] = useState("");
 
   const handleSubmit = async (e) => {

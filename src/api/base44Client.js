@@ -141,7 +141,9 @@ const auth = {
     return request('POST', '/auth/update-me', patch || {});
   },
   async changePassword({ currentPassword, newPassword }) {
-    return request('POST', '/auth/change-password', { currentPassword, newPassword });
+    const r = await request('POST', '/auth/change-password', { currentPassword, newPassword });
+    if (r?.access_token) setSentinel(r.access_token);
+    return r;
   },
   async resetPasswordRequest(email) {
     return request('POST', '/auth/reset-password-request', { email });
