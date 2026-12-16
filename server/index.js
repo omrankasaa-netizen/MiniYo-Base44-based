@@ -488,7 +488,7 @@ const PUBLIC_WRITES = {
 };
 
 // Fields a non-admin may never write on a Customer record (CRM/loyalty state).
-// Spend + tier accrual moved server-side to membershipEngine 'accrue_spend'.
+// Spend + tier accrual happens server-side when an order is delivered.
 const CUSTOMER_WRITE_BLOCKLIST = new Set([
   'is_blocked', 'tags', 'notes', 'current_tier', 'lifetime_spend_usd',
   'total_orders', 'total_spent_usd', 'free_delivery_credits_remaining',
@@ -795,6 +795,17 @@ app.post('/api/entities/:entity', ensureEntity, writeRateLimit, authorizeWrite('
       const prepaid = ['whish', 'card payment link'].includes(String(body.payment_method || '').toLowerCase());
       body.payment_status = prepaid ? 'pending' : '';
       delete body.payment_confirmed_at;
+      // Loyalty spend is counted by the server once staff mark it Delivered.
+      body.loyalty_pending = true;
+      delete body.loyalty_spend_usd;
+      delete body.delivered_processed;
+    }
+    if (req.params.entity === 'Customer' && !isAdmin(getUserFromRequest(req))) {
+      // Sign-up always starts from zero, whatever the browser sends.
+      for (const k of CUSTOMER_WRITE_BLOCKLIST) delete body[k];
+      Object.assign(body, {
+        current_tier: 'Bronze', lifetime_spend_usd: 0, free_delivery_credits_remaining: 0,
+      });
     }
     const record = createRecord(req.params.entity, body);
     maybeInvalidateDashboard(req.params.entity);

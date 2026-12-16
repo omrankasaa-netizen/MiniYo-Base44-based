@@ -621,23 +621,11 @@ function membershipEngine(body) {
   }
 
   if (action === 'accrue_spend') {
-    // Server-side lifetime-spend accrual after checkout. Previously the client
-    // PUT the new totals directly onto the Customer record, which let ANY
-    // guest overwrite spend/tier fields on ANY customer (inflating their own
-    // lifetime spend unlocks free-delivery credits). Now the client reports
-    // only the order amount and the server performs the monotonic increment.
-    const customer = getRecord('Customer', customer_id);
-    if (!customer) return { _status: 404, error: 'Customer not found' };
-    const amount = Number(body.amount_usd);
-    if (!Number.isFinite(amount) || amount <= 0 || amount > 100000) {
-      return { _status: 400, error: 'invalid amount_usd' };
-    }
-    updateRecord('Customer', customer_id, {
-      lifetime_spend_usd: (customer.lifetime_spend_usd || 0) + amount,
-      total_orders: (customer.total_orders || 0) + 1,
-      total_spent_usd: (customer.total_spent_usd || 0) + amount,
-    });
-    return { success: true };
+    // Retired: the amount and customer came from the browser, so anyone could
+    // invent spend and unlock tier credits. Spend is now counted from the order
+    // itself when staff mark it Delivered (accrueDeliveredSpend). Still answers
+    // OK because checkout tabs opened before the change call it mid-checkout.
+    return { success: true, deferred_until: 'Delivered' };
   }
 
   if (action === 'check_tier_upgrade') {
@@ -951,6 +939,36 @@ async function sendWelcomeEmailNew(body) {
   return { status: result.status, log_id: result.log_id };
 }
 
+// ─── Loyalty spend ──────────────────────────────────────────────────────────
+// The Customer behind an order. Signed-in checkouts store the User id in
+// order.customer_id, so fall back to that account's email.
+function loyaltyCustomerFor(order) {
+  if (!order.customer_id) return null;
+  const direct = getRecord('Customer', order.customer_id);
+  if (direct) return direct;
+  const email = String(getRecord('User', order.customer_id)?.email || '').toLowerCase();
+  if (!email) return null;
+  return queryRecords('Customer', { sort: '-created_date', limit: 5000 })
+    .find((c) => (c.email || '').toLowerCase() === email) || null;
+}
+
+// Adds a delivered order's total to its customer, once. Only orders stamped
+// loyalty_pending by the server at placement count: orders placed before that
+// stamp existed already had their spend added at checkout.
+function accrueDeliveredSpend(order, customer) {
+  const amount = Number(order.grand_total_usd);
+  if (!customer || !order.loyalty_pending || !Number.isFinite(amount) || amount <= 0) return 0;
+  db.transaction(() => {
+    updateRecord('Customer', customer.id, {
+      lifetime_spend_usd: (customer.lifetime_spend_usd || 0) + amount,
+      total_orders: (customer.total_orders || 0) + 1,
+      total_spent_usd: (customer.total_spent_usd || 0) + amount,
+    });
+    updateRecord('Order', order.id, { loyalty_pending: false, loyalty_spend_usd: amount });
+  })();
+  return amount;
+}
+
 // ─── Order delivered handler ────────────────────────────────────────────────
 // On delivery: ensure stock is committed, recompute the customer's lifetime
 // spend / tier, and notify the customer. Idempotent via order.delivered_processed.
@@ -969,10 +987,12 @@ async function onOrderDelivered(body, user) {
     stock_result = commitStock({ order_id }, user || { email: 'system' });
   }
 
-  // Recompute membership tier from lifetime spend.
+  // Count the order towards lifetime spend, then recompute the tier.
   let tier_result = { upgraded: false };
-  if (order.customer_id) {
-    tier_result = membershipEngine({ action: 'check_tier_upgrade', customer_id: order.customer_id });
+  const customer = loyaltyCustomerFor(order);
+  if (customer) {
+    accrueDeliveredSpend(order, customer);
+    tier_result = membershipEngine({ action: 'check_tier_upgrade', customer_id: customer.id });
   }
 
   updateRecord('Order', order_id, {
@@ -1728,6 +1748,7 @@ const REGISTRY = {
 // of repeating inline role checks. Levels:
 //   'public'      — no auth required (storefront/checkout-triggered flows)
 //   'auth'        — any authenticated user
+//   'staff'       — any admin-panel role (staff, admin, super_admin)
 //   'admin'       — admin or super_admin
 //   'super_admin' — super_admin only (finance + user management)
 // Unknown/unlisted functions default to 'admin' (fail-safe, never 'public').
@@ -1738,7 +1759,7 @@ const GUARDS = {
   sendOrderNotification: 'public',
   sendOrderStatusUpdate: 'public',
   sendWelcomeEmailNew: 'public',
-  onOrderDelivered: 'public',
+  onOrderDelivered: 'staff',
   seedShippingZones: 'admin',
   cleanupOrphanVariants: 'admin',
   cleanupCategories: 'admin',
@@ -1769,6 +1790,9 @@ export function authorizeFunction(level, user) {
   if (level === 'public') return null;
   if (!user) return { _status: 401, error: 'Authentication required' };
   if (level === 'auth') return null;
+  if (level === 'staff') {
+    return isAdmin(user) || user.role === 'staff' ? null : { _status: 403, error: 'Forbidden: staff access required' };
+  }
   if (level === 'admin') {
     return isAdmin(user) ? null : { _status: 403, error: 'Forbidden: admin access required' };
   }

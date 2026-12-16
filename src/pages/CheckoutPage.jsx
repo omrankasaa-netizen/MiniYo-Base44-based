@@ -740,26 +740,9 @@ export default function CheckoutPage() {
         }
       }
 
-      // Update customer lifetime spend and check tier upgrades. The accrual is
-      // computed SERVER-SIDE (membershipEngine 'accrue_spend') — clients only
-      // report the order amount, so loyalty fields can no longer be forged.
-      if (customer) {
-        await base44.functions.invoke('membershipEngine', {
-          action: 'accrue_spend',
-          customer_id: customer.id,
-          amount_usd: grandTotal,
-        });
+      // Loyalty spend and tier upgrades are handled by the server once the order
+      // is marked Delivered (onOrderDelivered), never reported from here.
 
-        // Check for tier upgrades
-        try {
-          await base44.functions.invoke('membershipEngine', {
-            action: 'check_tier_upgrade',
-            customer_id: customer.id
-          });
-        } catch (e) {
-          console.error('Tier upgrade check failed:', e);
-        }
-      }
       // Increment promo code usage
       if (promoCode) {
         await base44.entities.PromoCode.update(promoCode.id, { times_used: (promoCode.times_used || 0) + 1 });
