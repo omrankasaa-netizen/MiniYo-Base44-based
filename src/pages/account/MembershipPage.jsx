@@ -110,6 +110,9 @@ export default function MembershipPage() {
               initial={{ width: 0 }} animate={{ width: `${progress}%` }} transition={{ duration: 0.8, ease: 'easeOut' }} />
           </div>
           <p className="text-xs text-muted-foreground mt-1.5">${totalSpent.toFixed(2)} / ${nextThreshold}</p>
+          <p className="text-xs text-muted-foreground mt-1">
+            {t('Orders count once they are delivered.', 'بتنحسب الطلبات بعد التوصيل.')}
+          </p>
         </div>
       )}
 
