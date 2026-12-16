@@ -185,3 +185,23 @@ test('welcome credits are granted once, to a real customer', async () => {
   assert.equal((await grant('nobody')).status, 404);
   assert.equal((await grant([mine.id])).status, 404);
 });
+
+test('PromoCode: shoppers may only count one use, never edit a code', async () => {
+  const put = async (role, body) => {
+    const headers = { 'Content-Type': 'application/json' };
+    if (role) headers.Authorization = `Bearer ${tokens[role]}`;
+    const res = await fetch(`${base.replace('/Product', '/PromoCode')}/${promo.id}`, {
+      method: 'PUT', headers, body: JSON.stringify(body),
+    });
+    return res.status;
+  };
+  let used = 0;
+  for (const role of [null, 'customer']) {
+    assert.equal(await put(role, { discount_value: 100 }), 403);
+    assert.equal(await put(role, { times_used: used + 1, is_active: false }), 403);
+    assert.equal(await put(role, { times_used: used + 5 }), 403);
+    assert.equal(await put(role, { times_used: used + 1 }), 200);
+    used += 1;
+  }
+  assert.equal(await put('staff', { discount_value: 15 }), 200);
+});

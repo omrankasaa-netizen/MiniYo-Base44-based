@@ -547,10 +547,10 @@ function authorizeWrite(op) {
     }
 
     if (PUBLIC_WRITES[entity]?.includes(op)) {
-      // Guest PromoCode update: allow ONLY a times_used increment of exactly 1
+      // Non-admin PromoCode update: allow ONLY a times_used increment of exactly 1
       // (checkout's promo redemption counter). Previously a guest could rewrite
       // ANY promo field — e.g. set a 100% discount or activate dead codes.
-      if (entity === 'PromoCode' && op === 'update' && !user) {
+      if (entity === 'PromoCode' && op === 'update') {
         const rec = getRecord('PromoCode', req.params.id);
         const keys = Object.keys(req.body || {});
         const nextVal = Number(req.body?.times_used);
