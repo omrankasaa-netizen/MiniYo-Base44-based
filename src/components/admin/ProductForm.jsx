@@ -458,6 +458,9 @@ export default function ProductForm({ product, categories, onClose, onSaved, clo
           : [],
         image_url: primaryForSave?.url || '',
       };
+      // Product loaded without a cost field and none typed: leave the stored
+      // cost alone instead of overwriting it with null.
+      if (product?.id && !('cost_usd' in product) && !form.cost_usd) delete payload.cost_usd;
 
       let productId;
       if (isNew) {

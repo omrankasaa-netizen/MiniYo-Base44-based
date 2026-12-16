@@ -600,17 +600,23 @@ function membershipEngine(body) {
     : null;
 
   if (action === 'grant_bronze_credits') {
+    // Reachable by guests (sign-up at checkout), so it must be a one-time
+    // welcome grant: real customer, and no credit ever issued to them before.
+    if (!customer_id || typeof customer_id !== 'string' || !getRecord('Customer', customer_id)) {
+      return { _status: 404, error: 'Customer not found' };
+    }
+    if (queryRecords('FreeDeliveryCredit', { query: { customer_id }, limit: 1 }).length > 0) {
+      return { success: true, creditsGranted: 0 };
+    }
     const bronzeCredits = settings.bronze_credits ?? 2;
     for (let i = 0; i < bronzeCredits; i++) {
       createRecord('FreeDeliveryCredit', {
         customer_id, source_tier: 'Bronze', granted_at: nowIso(), expires_at: expiresAt, status: 'available',
       });
     }
-    if (customer_id && getRecord('Customer', customer_id)) {
-      updateRecord('Customer', customer_id, {
-        current_tier: 'Bronze', free_delivery_credits_remaining: bronzeCredits,
-      });
-    }
+    updateRecord('Customer', customer_id, {
+      current_tier: 'Bronze', free_delivery_credits_remaining: bronzeCredits,
+    });
     return { success: true, creditsGranted: bronzeCredits };
   }
 
